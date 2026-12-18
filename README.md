@@ -11,6 +11,8 @@ CPU, memory, frames, network and power for one app or the whole phone, over adb.
 - **Frames**: every frame against the vsync budget, FPS, jank %, percentiles and what caused the jank
 - **Network**: traffic per app, every connection with its host name (TLS SNI, DNS or HTTP), DNS lookups and why connections failed, through a small [agent app](android-agent/README.md) that works like a local VPN
 - **Power**: battery drain in mA and W, mAh used, every thermal sensor, throttling, Doze, standby bucket, jobs and alarms
+- **Events**: crashes with their stack trace, ANRs, process deaths and why, Activity start times, slow GCs and StrictMode violations, read from logcat. Crashes, ANRs, deaths and starts are lines on every chart, so a memory jump or a restart comes with its cause
+- **Logcat**: the app's log live, kept across restarts and crashes, filtered by level or text, with the lines that became events marked; from any event, `Enter` opens the log where it happened
 - **Headless**: `record` and `snapshot` print JSON or CSV, markers measure a single action, `--assert` fails a CI job on a regression. Built to be driven by scripts and AI agents.
 
 When the phone can't provide something, the panel says **not supported on this device** and why, instead of showing zeros.
@@ -75,9 +77,11 @@ adbtop -p com.example.app --capture   # with per-app network capture
 
 | Key | Action |
 |---|---|
-| `1`–`6`, `Tab` | Overview, CPU, Memory, Frames, Network, Power |
+| `1`–`7`, `Tab` | Overview, CPU, Memory, Frames, Network, Power, Logcat |
 | `p` / `x` / `d` | Pick an app / watch the whole device / pick a device |
 | `m` / `M` | Drop a marker on every chart / with a label |
+| `l` | App events: crashes, ANRs, deaths, starts, GC, StrictMode, with details; `Enter` opens the log at that event |
+| `f`, `v`, `End` | Logcat page: this app or the whole device, lowest level (V D I W E), follow new lines |
 | `w` | Chart window: 1, 2, 5, 15, 30 minutes |
 | `c` | Start or stop the network capture |
 | `a` | Actions: launch, cold start (measured and marked), force stop, reset frame stats, Doze, standby bucket, fake unplug, install the capture agent |
@@ -131,6 +135,7 @@ adbtop record -p com.example.app --duration 2m \
   --assert 'frames.janky_pct < 5' \
   --assert 'memory.pss_mb.growth_per_min < 0.5' \
   --assert 'network.failed == 0' \
+  --assert 'events.crashes == 0' \
   -o ci.json
 ```
 
@@ -158,8 +163,9 @@ Then ask in plain words, for example "check whether com.example.app leaks memory
 | `frames` | Frames, janky %, p50–p99, GPU percentiles, refresh rate, FPS, jank causes |
 | `network` | Bytes, rates, connections, failures, top hosts, DNS failures |
 | `power` | Battery, `drain_ma`, `used_mah`, thermal status and peak per sensor, Doze, jobs |
+| `events` | Crashes, ANRs, deaths, Activity starts (slowest in ms), GC count and time, StrictMode violations; `list` with the time and label of each, and the stack of crashes, ANRs and violations |
 | `markers`, `after_markers` | Markers and what followed each one |
-| `warnings` | Plain sentences with numbers: PSS growing, AppContexts growing while Activities stay flat, failing hosts, throttling, phone plugged in |
+| `warnings` | Plain sentences with numbers: crashes and ANRs, PSS growing, AppContexts growing while Activities stay flat, failing hosts, throttling, phone plugged in |
 | `assertions` | Each check, its value and whether it passed |
 
 App and system CPU are shares of all cores (100 = every core busy); thread CPU is % of one core.
@@ -198,7 +204,7 @@ accent = "#ffcc66"
 
 ## How it works
 
-All the fast `/proc` reads (CPU, threads, memory, network, clocks) are one `grep` per interval over a persistent `adb shell`. `dumpsys meminfo`, `dumpsys gfxinfo` and the slower services each have their own shell, so a slow command never delays the others. At startup a probe reads the Android version, the CPU clusters and which services exist. Everything feeds one session that keeps the history; the TUI, the JSON report and the sample stream all read from it.
+All the fast `/proc` reads (CPU, threads, memory, network, clocks) are one `grep` per interval over a persistent `adb shell`. `dumpsys meminfo`, `dumpsys gfxinfo` and the slower services each have their own shell, so a slow command never delays the others. One `adb logcat` stream feeds both the Logcat page and the events; a line belongs to the app by its process id, or by the package name when the system logs about it. At startup a probe reads the Android version, the CPU clusters and which services exist. Everything feeds one session that keeps the history; the TUI, the JSON report and the sample stream all read from it.
 
 The [agent app](android-agent/README.md) runs a local VPN on the phone and streams protobuf snapshots ([`proto/agent.proto`](proto/agent.proto)) over `adb forward`.
 

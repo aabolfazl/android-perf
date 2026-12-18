@@ -16,11 +16,16 @@ use crate::actions::{self, Act, Console, ConsoleMsg, Tweaks};
 use crate::cli::Common;
 use crate::collect::{self, Collectors, Groups, Update};
 use crate::config::{CaptureMode, Config, CpuUnits, GraphStyle, MemChart, NetScale, TempUnit};
+use crate::events::Kind;
 use crate::model::{Device, Source};
 use crate::session::Session;
 use crate::theme::{self, Theme};
 
-pub const PAGES: [&str; 6] = ["Overview", "CPU", "Memory", "Frames", "Network", "Power"];
+pub const PAGES: [&str; 7] = [
+    "Overview", "CPU", "Memory", "Frames", "Network", "Power", "Logcat",
+];
+pub const LOG_PAGE: usize = 6;
+const LOG_LEVELS: [char; 5] = ['V', 'D', 'I', 'W', 'E'];
 pub const WINDOWS: [u32; 5] = [60, 120, 300, 900, 1800];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +39,7 @@ pub enum Popup {
     Actions,
     Prompt,
     Console,
+    Events,
 }
 
 pub struct ActionDone {
@@ -73,7 +79,12 @@ pub struct App {
     pub cursor: usize,
     pub filter: String,
     pub input: String,
-    pub scroll: [usize; 6],
+    pub scroll: [usize; PAGES.len()],
+    pub log_all: bool,
+    pub log_level: usize,
+    pub log_anchor: Option<u64>,
+    pub log_mark: Option<u64>,
+    pub log_rows: std::cell::Cell<usize>,
     pub sort: Sort,
     pub group_pools: bool,
     pub table_filter: String,
@@ -82,6 +93,7 @@ pub struct App {
     pub quit: bool,
     pub pcap: Option<PathBuf>,
     pub console: Console,
+    pub events_scroll: usize,
     pub tweaks: Tweaks,
     package_tx: watch::Sender<Option<String>>,
     pcap_started: bool,
@@ -171,7 +183,9 @@ impl App {
         }
         self.resume();
         self.session.reset_app(package.clone());
-        self.scroll = [0; 6];
+        self.scroll = [0; PAGES.len()];
+        self.log_anchor = None;
+        self.log_mark = None;
         let _ = self.package_tx.send(package.clone());
         if package.is_some() {
             self.config.last_package = package;
@@ -299,7 +313,7 @@ pub fn settings_rows(app: &App) -> Vec<SettingRow> {
             Setting::StartPage,
             "",
             "Start page",
-            PAGES[(c.start_page.clamp(1, 6) - 1) as usize].into(),
+            PAGES[(c.start_page.clamp(1, 7) - 1) as usize].into(),
             "",
         ),
         row(
@@ -458,7 +472,7 @@ fn change_setting(app: &mut App, key: Setting, forward: bool) -> bool {
             }
         }
         Setting::KeyHints => c.key_hints = !c.key_hints,
-        Setting::StartPage => c.start_page = step(&[1, 2, 3, 4, 5, 6], c.start_page, forward),
+        Setting::StartPage => c.start_page = step(&[1, 2, 3, 4, 5, 6, 7], c.start_page, forward),
         Setting::CpuUnits => {
             c.cpu_units = if c.cpu_units == CpuUnits::AllCores {
                 CpuUnits::OneCore
@@ -949,6 +963,36 @@ fn handle_key(app: &mut App, rt: &mut Runtime, key: KeyEvent) {
             }
             return;
         }
+        Popup::Events => {
+            let last = app.session.events.len().saturating_sub(1);
+            let before = app.cursor;
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('l') => app.popup = Popup::None,
+                KeyCode::Up => app.cursor = app.cursor.min(last).saturating_sub(1),
+                KeyCode::Down => app.cursor = (app.cursor + 1).min(last),
+                KeyCode::Home => app.cursor = 0,
+                KeyCode::End => app.cursor = last,
+                KeyCode::PageDown => {
+                    let lines = app
+                        .session
+                        .events
+                        .get(app.cursor)
+                        .map_or(0, |e| e.detail.len());
+                    app.events_scroll = (app.events_scroll + 10).min(lines.saturating_sub(1));
+                }
+                KeyCode::PageUp => app.events_scroll = app.events_scroll.saturating_sub(10),
+                KeyCode::Enter => {
+                    let idx = app.cursor.min(last);
+                    jump_to_event(app, idx);
+                    return;
+                }
+                _ => {}
+            }
+            if app.cursor != before {
+                app.events_scroll = 0;
+            }
+            return;
+        }
         Popup::Console => {
             let len = app.console.lines.len();
             match key.code {
@@ -1101,6 +1145,10 @@ fn handle_key(app: &mut App, rt: &mut Runtime, key: KeyEvent) {
             _ => {}
         }
         app.scroll[app.page] = 0;
+        app.log_anchor = None;
+        return;
+    }
+    if app.page == LOG_PAGE && log_page_key(app, key.code) {
         return;
     }
     match key.code {
@@ -1112,7 +1160,7 @@ fn handle_key(app: &mut App, rt: &mut Runtime, key: KeyEvent) {
                 app.page = 0;
             }
         }
-        KeyCode::Char(c @ '1'..='6') => app.page = c as usize - '1' as usize,
+        KeyCode::Char(c @ '1'..='7') => app.page = c as usize - '1' as usize,
         KeyCode::Tab => app.page = (app.page + 1) % PAGES.len(),
         KeyCode::BackTab => app.page = (app.page + PAGES.len() - 1) % PAGES.len(),
         KeyCode::Char(' ') => app.toggle_pause(),
@@ -1161,6 +1209,11 @@ fn handle_key(app: &mut App, rt: &mut Runtime, key: KeyEvent) {
         KeyCode::Char('u') if app.page == 5 => run_act(app, rt, Act::Unplug),
         KeyCode::Char('r') if app.page == 3 => run_act(app, rt, Act::ResetFrames),
         KeyCode::Char('?') | KeyCode::Char('h') => app.popup = Popup::Help,
+        KeyCode::Char('l') => {
+            app.cursor = app.session.events.len().saturating_sub(1);
+            app.events_scroll = 0;
+            app.popup = Popup::Events;
+        }
         KeyCode::Char('s') => {
             app.sort = match (app.page, app.sort) {
                 (4, Sort::Recent) => Sort::Bytes,
@@ -1183,6 +1236,114 @@ fn handle_key(app: &mut App, rt: &mut Runtime, key: KeyEvent) {
         KeyCode::Home => app.scroll[app.page] = 0,
         _ => {}
     }
+}
+
+fn log_page_key(app: &mut App, code: KeyCode) -> bool {
+    match code {
+        KeyCode::Char('f') => {
+            app.log_all = !app.log_all;
+            app.log_anchor = None;
+        }
+        KeyCode::Char('v') => {
+            app.log_level = (app.log_level + 1) % LOG_LEVELS.len();
+            app.log_anchor = None;
+        }
+        KeyCode::Up => log_step(app, -1),
+        KeyCode::Down => log_step(app, 1),
+        KeyCode::PageUp => log_step(app, -20),
+        KeyCode::PageDown => log_step(app, 20),
+        KeyCode::Home => log_step(app, isize::MIN / 2),
+        KeyCode::End => {
+            app.log_anchor = None;
+            app.log_mark = None;
+        }
+        _ => return false,
+    }
+    true
+}
+
+pub fn log_level_name(app: &App) -> char {
+    LOG_LEVELS[app.log_level]
+}
+
+fn contains_ci(hay: &str, needle: &str) -> bool {
+    if needle.is_ascii() {
+        let n = needle.as_bytes();
+        n.is_empty()
+            || hay
+                .as_bytes()
+                .windows(n.len())
+                .any(|w| w.eq_ignore_ascii_case(n))
+    } else {
+        hay.to_lowercase().contains(needle)
+    }
+}
+
+pub fn log_view(app: &App) -> Vec<usize> {
+    let s = &app.session;
+    let all = app.log_all || s.package.is_none();
+    let min = app.log_level as u8;
+    let q = app.table_filter.to_lowercase();
+    s.log
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| {
+            (all || s.is_app_line(l))
+                && (l.kind.is_some() || crate::events::level_rank(l.level) >= min)
+                && (contains_ci(&l.msg, &q) || contains_ci(&l.tag, &q))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+pub fn log_end(app: &App, view: &[usize]) -> usize {
+    let log = &app.session.log;
+    let end = match app.log_anchor {
+        None => view.len(),
+        Some(a) => view.partition_point(|&i| log[i].seq <= a),
+    };
+    end.max(app.log_rows.get().min(view.len()))
+}
+
+fn log_step(app: &mut App, delta: isize) {
+    let view = log_view(app);
+    if view.is_empty() {
+        return;
+    }
+    let len = view.len() as isize;
+    let rows = (app.log_rows.get().max(1) as isize).min(len);
+    let end = (log_end(app, &view) as isize)
+        .saturating_add(delta)
+        .clamp(rows, len);
+    app.log_anchor = (end < len).then(|| app.session.log[view[end as usize - 1]].seq);
+}
+
+fn jump_to_event(app: &mut App, idx: usize) {
+    let s = &app.session;
+    let Some(e) = s.events.get(idx) else {
+        return;
+    };
+    let first = e.detail.first();
+    let Some(seq) = s
+        .log
+        .iter()
+        .filter(|l| l.kind == Some(e.kind) && Some(&l.msg) == first && s.is_app_line(l))
+        .min_by(|a, b| (a.secs - e.secs).abs().total_cmp(&(b.secs - e.secs).abs()))
+        .map(|l| l.seq)
+    else {
+        app.toast("this event's lines are no longer in the log buffer", true);
+        return;
+    };
+    app.popup = Popup::None;
+    app.page = LOG_PAGE;
+    app.log_all = false;
+    app.log_level = 0;
+    app.table_filter.clear();
+    app.log_mark = Some(seq);
+    let view = log_view(app);
+    let pos = view.partition_point(|&i| app.session.log[i].seq < seq);
+    let end = (pos + app.log_rows.get().max(9) / 3).min(view.len());
+    app.log_anchor = (end < view.len()).then(|| app.session.log[view[end - 1]].seq);
 }
 
 fn restore_terminal() {
@@ -1349,7 +1510,7 @@ pub async fn run(common: Common, theme_arg: Option<String>) -> i32 {
     };
     let window_s = config.window_s;
     let mut app = App {
-        page: (config.start_page.clamp(1, 6) - 1) as usize,
+        page: (config.start_page.clamp(1, 7) - 1) as usize,
         popup: Popup::None,
         themes,
         theme,
@@ -1365,7 +1526,12 @@ pub async fn run(common: Common, theme_arg: Option<String>) -> i32 {
         cursor: 0,
         filter: String::new(),
         input: String::new(),
-        scroll: [0; 6],
+        scroll: [0; PAGES.len()],
+        log_all: false,
+        log_level: 0,
+        log_anchor: None,
+        log_mark: None,
+        log_rows: std::cell::Cell::new(20),
         sort: Sort::Cpu,
         group_pools: false,
         table_filter: String::new(),
@@ -1374,6 +1540,7 @@ pub async fn run(common: Common, theme_arg: Option<String>) -> i32 {
         quit: false,
         pcap: common.pcap.clone(),
         console: Console::default(),
+        events_scroll: 0,
         tweaks: Tweaks::default(),
         package_tx,
         pcap_started: false,
@@ -1434,8 +1601,23 @@ pub async fn run(common: Common, theme_arg: Option<String>) -> i32 {
                         if let Update::CaptureError(e) = &update {
                             app.toast(format!("capture: {e}"), true);
                         }
+                        let alerts = |s: &Session| s.event_count(Kind::Crash) + s.event_count(Kind::Anr);
+                        let before = alerts(app.current());
+                        let unseen = matches!(update, Update::LogLines(_)) && app.page != LOG_PAGE;
                         app.current().apply(update);
-                        dirty = true;
+                        if alerts(app.current()) > before {
+                            let label = app
+                                .current()
+                                .events
+                                .iter()
+                                .rev()
+                                .find(|e| matches!(e.kind, Kind::Crash | Kind::Anr))
+                                .map(|e| e.label.clone());
+                            if let Some(label) = label {
+                                app.toast(format!("{label} · press l for details"), true);
+                            }
+                        }
+                        dirty |= !unseen;
                         if !capture_requested && auto_capture && app.session.caps.is_some() {
                             capture_requested = true;
                             toggle_capture(&mut app, &rt);
@@ -1512,4 +1694,18 @@ pub async fn run(common: Common, theme_arg: Option<String>) -> i32 {
         let _ = app.save_config();
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_ignores_case_without_allocating_for_ascii() {
+        assert!(contains_ci("OkHttp --> GET", "okhttp"));
+        assert!(contains_ci("anything", ""));
+        assert!(!contains_ci("short", "longer needle"));
+        assert!(contains_ci("Ünïcode Tag", "ünï"));
+        assert!(!contains_ci("abc", "abd"));
+    }
 }

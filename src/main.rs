@@ -4,6 +4,7 @@ mod agent;
 mod cli;
 mod collect;
 mod config;
+mod events;
 mod headless;
 mod model;
 mod parse;

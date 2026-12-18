@@ -408,21 +408,12 @@ impl<'a> Pen<'a> {
             }
         }
         let n = lines.iter().map(|l| l.data.len()).max().unwrap_or(0);
-        let marker_cols: Vec<(u16, &str)> = o
-            .markers
-            .iter()
-            .filter(|(idx, _)| n >= 2 && *idx < n)
-            .map(|&(idx, label)| {
-                (
-                    plot.x
-                        + ((idx as f32 / (n - 1) as f32) * (plot.width - 1) as f32).round() as u16,
-                    label,
-                )
-            })
-            .collect();
-        for &(col, _) in &marker_cols {
-            for r in 0..plot.height {
-                self.put(col, plot.y + r, "┊", t.yellow);
+        if n >= 2 {
+            for &(idx, _, color) in o.markers.iter().filter(|m| m.0 < n) {
+                let col = sample_col(plot, idx, n);
+                for r in 0..plot.height {
+                    self.put(col, plot.y + r, "┊", color);
+                }
             }
         }
         if self.braille {
@@ -430,22 +421,7 @@ impl<'a> Pen<'a> {
         } else {
             self.block_lines(plot, lines, o.ymin, span);
         }
-        for &(col, label) in &marker_cols {
-            let text = format!("▾{label}");
-            if col + width(&text) > plot.right() {
-                let x = col.saturating_sub(width(label));
-                self.text(
-                    x,
-                    plot.y,
-                    &format!("{label}▾"),
-                    t.yellow,
-                    true,
-                    plot.right(),
-                );
-            } else {
-                self.text(col, plot.y, &text, t.yellow, true, plot.right());
-            }
-        }
+        self.marker_labels(plot, n, o.markers, false);
         if let Some([l, m, r]) = o.xlabels {
             let y = plot.bottom();
             let fits_ends = plot.width >= width(l) + width(r) + 2;
@@ -601,6 +577,63 @@ impl<'a> Pen<'a> {
     }
 }
 
+impl Pen<'_> {
+    pub fn marker_labels(
+        &mut self,
+        plot: Rect,
+        n: usize,
+        marks: &[(usize, &str, Color)],
+        clear: bool,
+    ) {
+        if n < 2 {
+            return;
+        }
+        let bg = self.t.bg;
+        let mut taken = Vec::new();
+        for &(idx, label, color) in marks.iter().filter(|m| m.0 < n) {
+            let (x, text) = marker_label(sample_col(plot, idx, n), label, plot);
+            let end = (x + width(&text)).min(plot.right());
+            let Some(row) = label_row(&mut taken, x, end, plot.height.min(3)) else {
+                continue;
+            };
+            if clear {
+                for cx in x..end {
+                    self.bg(cx, plot.y + row, bg);
+                }
+            }
+            self.text(x, plot.y + row, &text, color, true, plot.right());
+        }
+    }
+}
+
+pub fn sample_col(plot: Rect, idx: usize, n: usize) -> u16 {
+    plot.x + ((idx as f32 / (n - 1) as f32) * (plot.width - 1) as f32).round() as u16
+}
+
+const MAX_MARKER_LABEL: usize = 28;
+
+pub fn marker_label(col: u16, label: &str, plot: Rect) -> (u16, String) {
+    let right = plot.right().saturating_sub(col + 1) as usize;
+    let left = col.saturating_sub(plot.x) as usize;
+    let want = width(label).min(MAX_MARKER_LABEL as u16) as usize;
+    if want <= right || right >= left {
+        (col, format!("▾{}", trunc(label, want.min(right))))
+    } else {
+        let t = trunc(label, want.min(left));
+        (col - width(&t), format!("{t}▾"))
+    }
+}
+
+pub fn label_row(taken: &mut Vec<(u16, u16, u16)>, start: u16, end: u16, rows: u16) -> Option<u16> {
+    let row = (0..rows).find(|&r| {
+        !taken
+            .iter()
+            .any(|&(tr, a, b)| tr == r && start <= b && a <= end)
+    })?;
+    taken.push((row, start, end));
+    Some(row)
+}
+
 pub struct ChartLine<'a> {
     pub data: &'a [f32],
     pub color: Color,
@@ -614,7 +647,7 @@ pub struct ChartOpts<'a> {
     pub fmt: &'a dyn Fn(f32) -> String,
     pub label_w: u16,
     pub xlabels: Option<[&'a str; 3]>,
-    pub markers: &'a [(usize, &'a str)],
+    pub markers: &'a [(usize, &'a str, Color)],
     pub hlines: &'a [(f32, Color)],
 }
 
@@ -841,6 +874,29 @@ pub fn nice_max(v: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marker_labels_stack_instead_of_overlapping() {
+        let mut taken = Vec::new();
+        assert_eq!(label_row(&mut taken, 10, 30, 3), Some(0));
+        assert_eq!(label_row(&mut taken, 12, 20, 3), Some(1));
+        assert_eq!(label_row(&mut taken, 30, 40, 3), Some(1));
+        assert_eq!(label_row(&mut taken, 31, 40, 3), Some(0));
+        assert_eq!(label_row(&mut taken, 15, 18, 3), Some(2));
+        assert_eq!(label_row(&mut taken, 16, 17, 3), None);
+    }
+
+    #[test]
+    fn marker_labels_stay_inside_the_plot() {
+        let plot = Rect::new(10, 0, 40, 5);
+        assert_eq!(marker_label(12, "short", plot), (12, "▾short".into()));
+        let (x, text) = marker_label(47, "ConnectedDeviceDashboardActivity 567ms", plot);
+        assert!(x >= plot.x && x + width(&text) <= plot.right());
+        assert!(text.ends_with('▾') && text.contains('…'));
+        let (x, text) = marker_label(12, "ConnectedDeviceDashboardActivity 567ms", plot);
+        assert_eq!(x, 12);
+        assert!(width(&text) <= MAX_MARKER_LABEL as u16 + 1);
+    }
 
     #[test]
     fn resampling_keeps_peaks() {

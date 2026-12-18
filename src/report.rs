@@ -4,6 +4,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::collect::Groups;
+use crate::events::Kind;
 use crate::model::*;
 use crate::session::{Series, Session};
 
@@ -87,6 +88,8 @@ pub struct Report {
     pub network: Option<NetworkOut>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub power: Option<PowerOut>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub events: Option<EventsOut>,
     pub after_markers: Vec<AfterMarker>,
     pub warnings: Vec<String>,
     pub assertions: Vec<AssertionOut>,
@@ -130,6 +133,68 @@ pub struct SessionOut {
 pub struct MarkerOut {
     pub t_s: f32,
     pub label: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EventsOut {
+    pub crashes: u32,
+    pub anrs: u32,
+    pub deaths: u32,
+    pub starts: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slowest_start_ms: Option<f32>,
+    pub gc: u32,
+    pub gc_ms: f32,
+    pub strict_mode: u32,
+    pub list: Vec<EventOut>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EventOut {
+    pub t_s: f32,
+    pub kind: Kind,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ms: Option<f32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub detail: Vec<String>,
+}
+
+const REPORT_EVENTS: usize = 500;
+const REPORT_DETAIL_LINES: usize = 40;
+
+fn events_out(s: &Session) -> EventsOut {
+    let skip = s.events.len().saturating_sub(REPORT_EVENTS);
+    EventsOut {
+        crashes: s.event_count(Kind::Crash),
+        anrs: s.event_count(Kind::Anr),
+        deaths: s.event_count(Kind::Died),
+        starts: s.event_count(Kind::Start),
+        slowest_start_ms: s.slowest_start_ms,
+        gc: s.event_count(Kind::Gc),
+        gc_ms: r1(s.gc_ms as f32),
+        strict_mode: s.event_count(Kind::StrictMode),
+        list: s
+            .events
+            .iter()
+            .skip(skip)
+            .map(|e| EventOut {
+                t_s: r1(e.secs as f32),
+                kind: e.kind,
+                label: e.label.clone(),
+                pid: (e.pid > 0).then_some(e.pid),
+                ms: e.ms.map(r1),
+                detail: match e.kind {
+                    Kind::Crash | Kind::Anr | Kind::StrictMode => {
+                        e.detail.iter().take(REPORT_DETAIL_LINES).cloned().collect()
+                    }
+                    _ => Vec::new(),
+                },
+            })
+            .collect(),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -638,6 +703,7 @@ pub fn build(s: &Session, mode: &'static str, groups: Groups, after_window_s: f3
         frames,
         network,
         power,
+        events: s.package.as_ref().map(|_| events_out(s)),
         after_markers,
         warnings: Vec::new(),
         assertions: Vec::new(),
@@ -648,6 +714,28 @@ pub fn build(s: &Session, mode: &'static str, groups: Groups, after_window_s: f3
 
 fn warnings(s: &Session, r: &Report) -> Vec<String> {
     let mut w = Vec::new();
+    if let Some(ev) = &r.events {
+        let first = |kind: Kind| {
+            s.first_event[kind.index()]
+                .as_ref()
+                .map(|(t, label)| format!(" (first: {label} at {t:.1}s)"))
+                .unwrap_or_default()
+        };
+        if ev.crashes > 0 {
+            w.push(format!(
+                "events: the app crashed {} time(s){}",
+                ev.crashes,
+                first(Kind::Crash)
+            ));
+        }
+        if ev.anrs > 0 {
+            w.push(format!(
+                "events: the app was not responding (ANR) {} time(s){}",
+                ev.anrs,
+                first(Kind::Anr)
+            ));
+        }
+    }
     if let Some(app) = &r.app {
         match app.state {
             AppState::NotRunning => w.push(format!(

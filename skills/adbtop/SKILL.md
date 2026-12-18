@@ -40,7 +40,7 @@ wait
 
 `mark` and `stop` talk to the most recent recording. `--session ID` picks another; the id is printed on stderr when a recording starts without `-q`. `stop` makes the recording write its report and exit. In the report, `after_markers[i]` covers the `--after-marker` window (default 15 s) after each marker: `cpu_app_max`, `cpu_system_max`, `pss_mb_delta`, `rx_bytes`, `janky_frames`, `drain_ma_avg`.
 
-For app start time, `adb shell am start -W -S -n PKG/ACTIVITY` prints `TotalTime`; put a marker right before it.
+For app start time, `adb shell am start -W -S -n PKG/ACTIVITY` prints `TotalTime`; put a marker right before it. The report's `events.list` also has a `start` event per Activity shown, with its time in `ms`.
 
 Frames only exist while the app draws. An idle screen or a playing video gives `frames.rendered: 0`, so drive the UI (`adb shell input swipe 540 1800 540 600 200`) while recording.
 
@@ -51,12 +51,13 @@ Frames only exist while the app draws. An idle screen or a playing video gives `
 Numeric stats are objects `{avg, min, max, p95, last}`.
 
 - **CPU**: `cpu.app_pct`, `cpu.app_kernel_pct` and `cpu.system_pct` are shares of all cores (100 = every core busy). `cpu.top_threads[].now/avg/peak` are % of one core. Don't compare the two scales directly. `cpu.clusters[]` has clock speeds and throttling caps.
-- **Memory**: `memory.pss_mb` has `start`, `end`, `min`, `max`, `avg`, and `growth_per_min` only for recordings of at least 1 minute; a shorter recording can't show a leak. Leak signs: steady positive `growth_per_min`, a warning that the Java floor after GC rose, and `memory.objects` (`[start, end]` pairs) where `activities`, `app_contexts` or `views` keep growing while the user is back on the same screen. Java heap numbers and `memory.objects` are read every 30 s (that read makes the app GC), PSS every 2 s, so `memory.java_heap.gc_estimate` is not a count of the app's GCs.
+- **Memory**: `memory.pss_mb` has `start`, `end`, `min`, `max`, `avg`, and `growth_per_min` only for recordings of at least 1 minute; a shorter recording can't show a leak. Leak signs: steady positive `growth_per_min`, a warning that the Java floor after GC rose, and `memory.objects` (`[start, end]` pairs) where `activities`, `app_contexts` or `views` keep growing while the user is back on the same screen. Java heap numbers and `memory.objects` are read every 30 s (that read makes the app GC), PSS every 2 s, so `memory.java_heap.gc_estimate` is not a count of the app's GCs; use `events.gc` and `events.gc_ms`, the slow GCs Android logs.
 - **Frames**: `frames.janky_pct`, `p50_ms`…`p99_ms`, `refresh_hz`, `fps`. `frames.causes`: `slow_ui_thread` is main-thread work, `slow_draw_commands` and `slow_bitmap_uploads` are rendering, `high_input_latency` is the input queue, `deadline_missed` is frames past their deadline.
 - **Network**: `network.source` is `capture` (per app, from the agent: `top_hosts`, `failures` with reasons, `dns_failures`) or `device` (whole-phone byte counters only, no hosts).
 - **Power**: `power.drain_ma` and `power.used_mah` only mean something on battery. `power.thermal.status`, `worst` and `max_c` per sensor; `power.doze`; `power.jobs`.
+- **Events** (from logcat, only with `-p`): `events.crashes`, `anrs`, `deaths`, `starts`, `slowest_start_ms`, `gc`, `gc_ms`, `strict_mode`. `events.list[]` has `t_s`, `kind` (`crash`, `anr`, `died`, `start`, `gc`, `strict_mode`), `label`, and for crashes, ANRs and StrictMode the stack in `detail`. Line up `t_s` with `markers` to see what an action caused. When a recording shows a PSS jump, a jank spike or a restart, check `events.list` around that time first.
 
-Assertions are `PATH OP NUMBER` with `<`, `<=`, `>`, `>=`, `==` or `!=` over these paths. A path that is not in the report fails its check, so assert `memory.pss_mb.growth_per_min` only on recordings of a minute or more.
+Assertions are `PATH OP NUMBER` with `<`, `<=`, `>`, `>=`, `==` or `!=` over these paths. A path that is not in the report fails its check, so assert `memory.pss_mb.growth_per_min` only on recordings of a minute or more. `events.crashes == 0` and `events.anrs == 0` make good CI gates.
 
 ## Per-app network capture
 

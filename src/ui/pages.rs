@@ -4,13 +4,13 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::Color;
 
 use super::widgets::*;
-use super::{app_gate, interval_label, markers, tail, unsupported, xlabels};
+use super::{app_gate, event_color, interval_label, markers, tail, unsupported, xlabels};
 use crate::agent::proto::{ConnectionState, HostSource};
 use crate::config::{CpuUnits, MemChart, NetScale};
 use crate::model::{thermal_level_name, AppState, Source, TaskSample, THERMAL_LEVELS};
 use crate::session::{is_open, ConnRecord, TaskHist};
 use crate::theme::Theme;
-use crate::tui::{App, Sort};
+use crate::tui::{log_end, log_level_name, log_view, App, Sort};
 
 fn split(area: Rect, dir: Direction, c: &[Constraint]) -> Vec<Rect> {
     Layout::default()
@@ -50,7 +50,7 @@ fn last(s: &crate::session::Series) -> Option<f32> {
 struct Win {
     n: usize,
     xl: [String; 3],
-    marks: Vec<(usize, String)>,
+    marks: Vec<(usize, String, Color)>,
 }
 
 const MIN_SPAN: usize = 10;
@@ -82,8 +82,11 @@ impl Win {
         ])
     }
 
-    fn marks(&self) -> Vec<(usize, &str)> {
-        self.marks.iter().map(|(i, s)| (*i, s.as_str())).collect()
+    fn marks(&self) -> Vec<(usize, &str, Color)> {
+        self.marks
+            .iter()
+            .map(|(i, s, c)| (*i, s.as_str(), *c))
+            .collect()
     }
 }
 
@@ -597,23 +600,7 @@ fn stacked_chart(
     }
     let refs: Vec<(&[f32], Color)> = layers.iter().map(|(d, c, _)| (d.as_slice(), *c)).collect();
     pen.stacked(plot, &refs, max);
-    for (idx, label) in &win.marks {
-        if n < 2 {
-            break;
-        }
-        let col =
-            plot.x + ((*idx as f32 / (n - 1) as f32) * (plot.width - 1) as f32).round() as u16;
-        let (start, text) = if col + width(label) + 1 > plot.right() {
-            (col.saturating_sub(width(label)), format!("{label}▾"))
-        } else {
-            (col, format!("▾{label}"))
-        };
-        let end = (start + width(&text)).min(plot.right());
-        for x in start..end {
-            pen.bg(x, plot.y, t.bg);
-        }
-        pen.text(start, plot.y, &text, t.yellow, true, plot.right());
-    }
+    pen.marker_labels(plot, n, &win.marks(), true);
     let y = plot.bottom();
     pen.text(plot.x, y, &win.xl[0], t.dim, false, plot.right());
     pen.text(
@@ -4374,6 +4361,115 @@ fn temp_color_at(t: &Theme, i: usize) -> Color {
     [
         t.red, t.orange, t.yellow, t.aqua, t.blue, t.green, t.purple, t.fg,
     ][i % 8]
+}
+
+fn level_color(t: &Theme, level: char) -> Color {
+    match level {
+        'E' | 'F' | 'A' => t.red,
+        'W' => t.yellow,
+        'I' => t.fg,
+        'D' => t.gray,
+        _ => t.dim,
+    }
+}
+
+pub fn logcat(pen: &mut Pen, app: &App, area: Rect) {
+    let t = pen.t;
+    let s = &app.session;
+    let view = log_view(app);
+    let all = app.log_all || s.package.is_none();
+    let end = log_end(app, &view);
+    let scope = match (&s.package, all) {
+        (Some(p), false) => p.clone(),
+        (Some(_), true) => "whole device".to_string(),
+        (None, _) => "whole device (no app picked)".to_string(),
+    };
+    let level = format!(" · ≥{}", log_level_name(app));
+    let count = format!(" · {} lines", view.len());
+    let state = if app.paused {
+        " · paused".to_string()
+    } else if end < view.len() {
+        format!(" · ↓ {} newer, end follows", view.len() - end)
+    } else {
+        " · following".to_string()
+    };
+    let inner = pen.panel(
+        area,
+        &[("Logcat", t.yellow, true)],
+        &[
+            (&scope, if all { t.purple } else { t.green }, false),
+            (&level, t.dim, false),
+            (&count, t.dim, false),
+            (
+                &state,
+                if end < view.len() { t.yellow } else { t.dim },
+                false,
+            ),
+        ],
+        None,
+    );
+    if inner.height == 0 {
+        return;
+    }
+    let rows = inner.height as usize;
+    app.log_rows.set(rows);
+    if s.log.is_empty() {
+        pen.note(inner, "Waiting for logcat…", t.dim);
+        return;
+    }
+    if view.is_empty() {
+        let msg = if !app.table_filter.is_empty() {
+            format!("No lines match \"{}\" (esc clears)", app.table_filter)
+        } else if !all {
+            "Nothing from this app yet. f shows the whole device.".to_string()
+        } else {
+            "No lines at this level. v lowers it.".to_string()
+        };
+        pen.note(inner, &msg, t.dim);
+        return;
+    }
+    let tag_w = if inner.width >= 120 { 20 } else { 12 };
+    let right = inner.right();
+    let start = end.saturating_sub(rows);
+    for (row, &i) in view[start..end].iter().enumerate() {
+        let l = &s.log[i];
+        let y = inner.y + row as u16;
+        if app.log_mark == Some(l.seq) {
+            for x in inner.x..right {
+                pen.bg(x, y, t.sel);
+            }
+        }
+        let lc = level_color(t, l.level);
+        let x = inner.x + 1;
+        if let Some(k) = l.kind {
+            pen.text(x, y, "●", event_color(t, k), true, right);
+        }
+        let x = pen.text(x + 2, y, &l.time, t.dim, false, right);
+        let mine = all && s.is_app_line(l);
+        let x = pen.text(
+            x + 1,
+            y,
+            &format!("{:>5}", l.pid),
+            if mine { t.green } else { t.dim2 },
+            mine,
+            right,
+        );
+        let x = pen.text(x + 1, y, &l.level.to_string(), lc, true, right);
+        let x = pen.text(
+            x + 1,
+            y,
+            &format!("{:<w$}", trunc(&l.tag, tag_w), w = tag_w),
+            t.blue,
+            false,
+            right,
+        );
+        let (color, bold) = match l.kind {
+            Some(k) => (event_color(t, k), true),
+            None if matches!(l.level, 'V' | 'D') => (t.gray, false),
+            None => (lc, false),
+        };
+        pen.text(x + 1, y, &l.msg, color, bold, right);
+    }
 }
 
 #[cfg(test)]

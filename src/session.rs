@@ -5,6 +5,7 @@ use chrono::{DateTime, Local};
 
 use crate::agent::proto;
 use crate::collect::Update;
+use crate::events::{belongs, Kind, LogEvent, RawLine};
 use crate::model::*;
 
 #[derive(Debug, Clone)]
@@ -341,6 +342,20 @@ pub struct Marker {
     pub label: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct AppEvent {
+    pub tick: u64,
+    pub secs: f64,
+    pub kind: Kind,
+    pub pid: u32,
+    pub label: String,
+    pub detail: Vec<String>,
+    pub ms: Option<f32>,
+}
+
+pub const MAX_EVENTS: usize = 2000;
+pub const MAX_LOG_LINES: usize = 20_000;
+
 #[derive(Debug, Clone, Default)]
 pub struct ConnRecord {
     pub id: u64,
@@ -529,6 +544,14 @@ pub struct Session {
     first_tick_at: Option<Instant>,
     last_tick_at: Option<Instant>,
     pub markers: Vec<Marker>,
+    pub events: VecDeque<AppEvent>,
+    pub event_counts: [u32; Kind::ALL.len()],
+    pub first_event: [Option<(f64, String)>; Kind::ALL.len()],
+    pub gc_ms: f64,
+    pub slowest_start_ms: Option<f32>,
+    pub log: VecDeque<RawLine>,
+    log_seq: u64,
+    pub app_pids: HashSet<u32>,
     pub fast: Option<FastSample>,
     pub app_state: AppState,
     pub app_restarts: u32,
@@ -600,6 +623,14 @@ impl Session {
             first_tick_at: None,
             last_tick_at: None,
             markers: Vec::new(),
+            events: VecDeque::new(),
+            event_counts: [0; Kind::ALL.len()],
+            first_event: Default::default(),
+            slowest_start_ms: None,
+            log: VecDeque::new(),
+            log_seq: 0,
+            app_pids: HashSet::new(),
+            gc_ms: 0.0,
             fast: None,
             app_state: AppState::NotSelected,
             app_restarts: 0,
@@ -654,6 +685,8 @@ impl Session {
         let packages = std::mem::take(&mut self.packages);
         let names = std::mem::take(&mut self.process_names);
         let capture = std::mem::take(&mut self.capture);
+        let log = std::mem::take(&mut self.log);
+        let log_seq = self.log_seq;
         let serial = self.serial.clone();
         *self = Session::new(serial, package, self.interval, cap);
         self.caps = caps;
@@ -662,6 +695,9 @@ impl Session {
         self.packages = packages;
         self.process_names = names;
         self.capture = capture;
+        self.log = log;
+        self.log_seq = log_seq;
+        self.note_running_app_pids();
     }
 
     pub fn add_marker(&mut self, label: impl Into<String>) {
@@ -694,6 +730,9 @@ impl Session {
                     if self.app_mem_first.is_none() || restart {
                         self.app_mem_first = Some(m.clone());
                     }
+                }
+                if let Some(m) = &m {
+                    self.app_pids.insert(m.pid);
                 }
                 self.app_mem = m;
             }
@@ -757,11 +796,14 @@ impl Session {
             Update::Processes { packages, names } => {
                 self.packages = packages;
                 self.process_names = names.into_iter().map(|p| (p.pid, p.name)).collect();
+                self.note_running_app_pids();
             }
             Update::Capture(snapshot) => {
                 self.support[Source::Capture.index()] = Support::Supported;
                 self.capture.apply(*snapshot);
             }
+            Update::Log(e) => self.on_log(e),
+            Update::LogLines(lines) => self.on_log_lines(lines),
             Update::CaptureStopped => self.capture.snapshot = None,
             Update::CaptureError(e) => {
                 if e == crate::agent::NOT_INSTALLED {
@@ -771,6 +813,113 @@ impl Session {
             }
         }
         false
+    }
+
+    fn note_running_app_pids(&mut self) {
+        if let Some(package) = self.package.as_deref() {
+            for (pid, name) in &self.process_names {
+                if belongs(name, package) {
+                    self.app_pids.insert(*pid);
+                }
+            }
+        }
+    }
+
+    fn on_log_lines(&mut self, lines: Vec<RawLine>) {
+        let secs = self.elapsed().as_secs_f64();
+        for mut line in lines {
+            if let (Some(package), Some(rest)) = (
+                self.package.as_deref(),
+                line.msg.strip_prefix("Start proc "),
+            ) {
+                if let Some((pid, name)) = rest.split_once(':') {
+                    let name = name.split(['/', ' ']).next().unwrap_or("");
+                    if let (Ok(pid), true) = (pid.parse(), belongs(name, package)) {
+                        self.app_pids.insert(pid);
+                    }
+                }
+            }
+            self.log_seq += 1;
+            line.seq = self.log_seq;
+            line.secs = secs;
+            if self.log.len() == MAX_LOG_LINES {
+                self.log.pop_front();
+            }
+            self.log.push_back(line);
+        }
+    }
+
+    fn owns(&self, process: Option<&str>, pid: u32) -> bool {
+        match (self.package.as_deref(), process) {
+            (None, _) => false,
+            (Some(package), Some(p)) => belongs(p, package),
+            (Some(_), None) => self.app_pids.contains(&pid),
+        }
+    }
+
+    pub fn is_app_line(&self, line: &RawLine) -> bool {
+        self.owns(line.owner.as_deref(), line.pid)
+    }
+
+    fn on_log(&mut self, e: LogEvent) {
+        if !self.owns(e.process.as_deref(), e.pid) {
+            return;
+        }
+        if e.pid > 0 {
+            self.app_pids.insert(e.pid);
+        }
+        if e.kind == Kind::Died && e.pid != 0 {
+            if let Some(prev) = self
+                .events
+                .iter_mut()
+                .rev()
+                .take(20)
+                .find(|p| p.kind == Kind::Died && p.pid == e.pid)
+            {
+                if prev.label.starts_with("died") && !e.label.starts_with("died") {
+                    prev.label = e.label;
+                }
+                prev.detail.extend(e.detail);
+                return;
+            }
+        }
+        let age = e.seen.map_or(Duration::ZERO, |t| t.elapsed());
+        let back = (age.as_secs_f32() / self.interval_s().max(0.05)).round() as u64;
+        let secs = self.elapsed().saturating_sub(age).as_secs_f64();
+        let k = e.kind.index();
+        self.event_counts[k] += 1;
+        self.first_event[k].get_or_insert_with(|| (secs, e.label.clone()));
+        match (e.kind, e.ms) {
+            (Kind::Gc, Some(ms)) => self.gc_ms += ms as f64,
+            (Kind::Start, Some(ms)) => {
+                self.slowest_start_ms = Some(self.slowest_start_ms.map_or(ms, |s| s.max(ms)))
+            }
+            _ => {}
+        }
+        if self.events.len() == MAX_EVENTS {
+            self.events.pop_front();
+        }
+        let at = self
+            .events
+            .iter()
+            .rposition(|p| p.secs <= secs)
+            .map_or(0, |i| i + 1);
+        self.events.insert(
+            at,
+            AppEvent {
+                tick: self.ticks.saturating_sub(back),
+                secs,
+                kind: e.kind,
+                pid: e.pid,
+                label: e.label,
+                detail: e.detail,
+                ms: e.ms,
+            },
+        );
+    }
+
+    pub fn event_count(&self, kind: Kind) -> u32 {
+        self.event_counts[kind.index()]
     }
 
     fn on_fast(&mut self, s: FastSample) {
@@ -790,6 +939,9 @@ impl Session {
         self.last_tick_at = Some(now);
         let nan = f32::NAN;
         self.app_state = s.app_state;
+        if let Some(a) = &s.app {
+            self.app_pids.insert(a.pid);
+        }
         if s.restarted {
             self.app_restarts += 1;
         }
@@ -1208,6 +1360,144 @@ pub struct HostTotal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn log(kind: Kind, pid: u32, process: Option<&str>, label: &str) -> Update {
+        Update::Log(LogEvent {
+            kind,
+            pid,
+            process: process.map(str::to_string),
+            label: label.to_string(),
+            detail: vec![label.to_string()],
+            ms: Some(10.0),
+            seen: None,
+        })
+    }
+
+    #[test]
+    fn keeps_only_the_apps_events() {
+        let mut s = Session::new(
+            None,
+            Some("com.example.app".into()),
+            Duration::from_secs(1),
+            10,
+        );
+        let name = |pid, name: &str| ProcessName {
+            pid,
+            name: name.into(),
+        };
+        s.apply(Update::Processes {
+            packages: Vec::new(),
+            names: vec![
+                name(4321, "com.example.app"),
+                name(4400, "com.example.app:sync"),
+                name(7000, "com.other"),
+            ],
+        });
+        s.apply(log(
+            Kind::Crash,
+            4321,
+            Some("com.example.app"),
+            "crash: NPE",
+        ));
+        s.apply(log(Kind::Crash, 7000, Some("com.other"), "crash: other"));
+        s.apply(log(Kind::Gc, 4400, None, "GC"));
+        s.apply(log(Kind::Gc, 7000, None, "GC other"));
+        s.apply(log(Kind::Start, 0, Some("com.example.application"), "Main"));
+        s.apply(log(
+            Kind::Died,
+            4321,
+            Some("com.example.app"),
+            "killed: low memory",
+        ));
+        s.apply(log(Kind::Died, 4321, Some("com.example.app"), "died"));
+        let labels: Vec<&str> = s.events.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, ["crash: NPE", "GC", "killed: low memory"]);
+        assert_eq!(s.event_count(Kind::Crash), 1);
+        assert_eq!(s.event_count(Kind::Died), 1);
+        assert_eq!(s.gc_ms, 10.0);
+        assert_eq!(
+            s.first_event[Kind::Crash.index()]
+                .as_ref()
+                .map(|f| f.1.as_str()),
+            Some("crash: NPE")
+        );
+
+        let mut report = crate::report::build(&s, "record", crate::collect::Groups::ALL, 15.0);
+        let ev = report.events.as_ref().unwrap();
+        assert_eq!((ev.crashes, ev.gc, ev.list.len()), (1, 1, 3));
+        assert!(report.warnings.iter().any(|w| w.contains("crashed 1 time")));
+        let pass = crate::report::evaluate_assertions(
+            &mut report,
+            &["events.crashes == 0".into(), "events.anrs == 0".into()],
+        );
+        assert!(!pass);
+    }
+
+    fn raw(pid: u32, tag: &str, msg: &str, owner: Option<&str>) -> RawLine {
+        RawLine {
+            seq: 0,
+            secs: 0.0,
+            time: "12:00:00.000".into(),
+            pid,
+            level: 'I',
+            tag: tag.into(),
+            msg: msg.into(),
+            kind: None,
+            owner: owner.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn log_lines_stay_the_apps_after_it_dies() {
+        let mut s = Session::new(
+            None,
+            Some("com.example.app".into()),
+            Duration::from_secs(1),
+            10,
+        );
+        s.apply(Update::LogLines(vec![
+            raw(
+                600,
+                "ActivityManager",
+                "Start proc 4321:com.example.app/u0a123 for activity",
+                None,
+            ),
+            raw(4321, "MainActivity", "onCreate", None),
+            raw(7000, "Other", "not ours", None),
+            raw(
+                600,
+                "ActivityManager",
+                "ANR in com.example.app",
+                Some("com.example.app"),
+            ),
+            raw(
+                600,
+                "ActivityManager",
+                "ANR in com.other",
+                Some("com.other"),
+            ),
+        ]));
+        s.process_names.clear();
+        let mine: Vec<&str> = s
+            .log
+            .iter()
+            .filter(|l| s.is_app_line(l))
+            .map(|l| l.msg.as_str())
+            .collect();
+        assert_eq!(mine, ["onCreate", "ANR in com.example.app"]);
+        let seqs: Vec<u64> = s.log.iter().map(|l| l.seq).collect();
+        assert_eq!(seqs, [1, 2, 3, 4, 5]);
+        s.reset_app(Some("com.other".into()));
+        assert_eq!(s.log.len(), 5);
+        assert!(!s.app_pids.contains(&4321));
+    }
+
+    #[test]
+    fn no_events_without_an_app() {
+        let mut s = Session::new(None, None, Duration::from_secs(1), 10);
+        s.apply(log(Kind::Crash, 1, Some("com.example.app"), "crash"));
+        assert!(s.events.is_empty());
+    }
 
     #[test]
     fn series_tracks_stats_and_skips_gaps() {

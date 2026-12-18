@@ -2,8 +2,10 @@ mod pages;
 pub mod widgets;
 
 use ratatui::layout::Rect;
+use ratatui::style::Color;
 use ratatui::Frame;
 
+use crate::events::Kind;
 use crate::model::{thermal_level_name, AppState, Source, Support};
 use crate::session::Series;
 use crate::tui::{settings_rows, App, Popup, PAGES};
@@ -53,7 +55,8 @@ pub fn draw(frame: &mut Frame, app: &App) {
             2 => pages::memory(&mut pen, app, body),
             3 => pages::frames(&mut pen, app, body),
             4 => pages::network(&mut pen, app, body),
-            _ => pages::power(&mut pen, app, body),
+            5 => pages::power(&mut pen, app, body),
+            _ => pages::logcat(&mut pen, app, body),
         }
     }
     match app.popup {
@@ -64,6 +67,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Popup::Help => help_popup(&mut pen, app, area),
         Popup::Actions => actions_popup(&mut pen, app, area),
         Popup::Console => console_popup(&mut pen, app, area),
+        Popup::Events => events_popup(&mut pen, app, area),
         Popup::Prompt => {
             if !app.console.title.is_empty() {
                 console_popup(&mut pen, app, area);
@@ -266,6 +270,142 @@ fn console_popup(pen: &mut Pen, app: &App, area: Rect) {
     }
 }
 
+fn clock(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    format!("{:02}:{:02}", s / 60, s % 60)
+}
+
+fn events_popup(pen: &mut Pen, app: &App, area: Rect) {
+    let t = pen.t;
+    let s = &app.session;
+    let r = Rect::new(
+        area.x + 2,
+        area.y + 2,
+        area.width.saturating_sub(4),
+        area.height.saturating_sub(5),
+    );
+    pen.clear(r);
+    let counts: Vec<String> = Kind::ALL
+        .iter()
+        .filter(|k| s.event_count(**k) > 0)
+        .map(|k| format!("{} {}", s.event_count(*k), k.name()))
+        .collect();
+    let summary = if counts.is_empty() {
+        String::new()
+    } else {
+        counts.join(" · ")
+    };
+    let title = match &s.package {
+        Some(p) => format!("Events · {p}"),
+        None => "Events".to_string(),
+    };
+    let inner = pen.panel(
+        r,
+        &[(&title, t.yellow, true)],
+        &[(&summary, t.dim, false)],
+        Some(t.aqua),
+    );
+    if inner.height < 4 {
+        return;
+    }
+    let body = Rect::new(
+        inner.x + 1,
+        inner.y,
+        inner.width.saturating_sub(2),
+        inner.height - 1,
+    );
+    if s.package.is_none() {
+        pen.note(
+            body,
+            "Pick an app with p to see its crashes, ANRs, activity starts and GC from logcat",
+            t.dim,
+        );
+    } else if s.events.is_empty() {
+        pen.note(
+            body,
+            "No events yet. Crashes, ANRs, process deaths, activity starts, slow GCs and StrictMode violations of this app show up here and on the charts.",
+            t.dim,
+        );
+    } else {
+        let list_h = (body.height / 2).clamp(3, 14).min(body.height);
+        let sel = app.cursor.min(s.events.len() - 1);
+        let start = (sel + 1).saturating_sub(list_h as usize);
+        for (row, (i, e)) in s
+            .events
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(list_h as usize)
+            .enumerate()
+        {
+            let y = body.y + row as u16;
+            let color = event_color(t, e.kind);
+            let selected = i == sel;
+            if selected {
+                for x in body.x..body.right() {
+                    pen.bg(x, y, t.sel);
+                }
+            }
+            let x = pen.text(
+                body.x,
+                y,
+                if selected { "▸ " } else { "  " },
+                t.yellow,
+                true,
+                body.right(),
+            );
+            let x = pen.text(x, y, &clock(e.secs), t.dim, false, body.right());
+            let x = pen.text(
+                x + 2,
+                y,
+                &format!("{:<10}", e.kind.name()),
+                color,
+                true,
+                body.right(),
+            );
+            pen.text(x + 1, y, &e.label, t.fg, selected, body.right());
+        }
+        let sep = body.y + list_h;
+        if sep < body.bottom() {
+            for x in body.x..body.right() {
+                pen.put(x, sep, "─", t.dim2);
+            }
+            let e = &s.events[sel];
+            let mut y = sep + 1;
+            let head = if e.pid > 0 {
+                format!("{} · pid {} · at {}", e.kind.name(), e.pid, clock(e.secs))
+            } else {
+                format!("{} · at {}", e.kind.name(), clock(e.secs))
+            };
+            pen.text(body.x, y, &head, event_color(t, e.kind), true, body.right());
+            y += 1;
+            for line in e.detail.iter().skip(app.events_scroll) {
+                if y >= body.bottom() {
+                    break;
+                }
+                let color = if line.trim_start().starts_with("at ") {
+                    t.dim
+                } else {
+                    t.fg
+                };
+                pen.text(body.x, y, line, color, false, body.right());
+                y += 1;
+            }
+        }
+    }
+    let hint: Vec<Seg> = vec![
+        ("↑↓", t.yellow, false),
+        (" select  ", t.dim, false),
+        ("enter", t.yellow, false),
+        (" show in logcat  ", t.dim, false),
+        ("pgup pgdn", t.yellow, false),
+        (" scroll details  ", t.dim, false),
+        ("esc", t.yellow, false),
+        (" close", t.dim, false),
+    ];
+    pen.segs(inner.x + 1, inner.bottom() - 1, &hint, inner.right());
+}
+
 fn prompt(pen: &mut Pen, app: &App, area: Rect) {
     let t = pen.t;
     let r = Rect::new(area.x, area.bottom().saturating_sub(4), area.width, 3);
@@ -315,16 +455,42 @@ pub fn tail(s: &Series, n: usize) -> Vec<f32> {
     out
 }
 
-pub fn markers(app: &App, n: usize) -> Vec<(usize, String)> {
-    let ticks = app.session.ticks;
-    app.session
-        .markers
+pub fn event_color(t: &crate::theme::Theme, kind: Kind) -> Color {
+    match kind {
+        Kind::Crash | Kind::Anr => t.red,
+        Kind::Died => t.orange,
+        Kind::Start => t.aqua,
+        Kind::Gc => t.purple,
+        Kind::StrictMode => t.blue,
+    }
+}
+
+pub fn markers(app: &App, n: usize) -> Vec<(usize, String, Color)> {
+    let s = &app.session;
+    let t = app.t();
+    let at = |tick: u64| {
+        let back = s.ticks.saturating_sub(tick) as usize;
+        (back < n).then(|| n - 1 - back)
+    };
+    let follows_crash = |e: &crate::session::AppEvent| {
+        e.kind == Kind::Died
+            && s.events
+                .iter()
+                .any(|c| matches!(c.kind, Kind::Crash | Kind::Anr) && c.tick.abs_diff(e.tick) <= 3)
+    };
+    let mut out: Vec<(u64, usize, String, Color)> = s
+        .events
         .iter()
-        .filter_map(|m| {
-            let back = (ticks - m.tick) as usize;
-            (back < n).then(|| (n - 1 - back, m.label.clone()))
-        })
-        .collect()
+        .filter(|e| e.kind.on_charts() && !follows_crash(e))
+        .filter_map(|e| Some((e.tick, at(e.tick)?, e.label.clone(), event_color(t, e.kind))))
+        .collect();
+    out.extend(
+        s.markers
+            .iter()
+            .filter_map(|m| Some((m.tick, at(m.tick)?, m.label.clone(), t.yellow))),
+    );
+    out.sort_by_key(|m| m.0);
+    out.into_iter().map(|(_, i, l, c)| (i, l, c)).collect()
 }
 
 pub fn span_label(s: u32) -> String {
@@ -603,13 +769,21 @@ fn footer(pen: &mut Pen, app: &App, r: Rect) {
         3 => &[("r", "reset stats")],
         4 => &[("s", "sort"), ("/", "filter"), ("↑↓", "scroll")],
         5 => &[("z", "doze"), ("b", "bucket"), ("u", "fake unplug")],
+        6 => &[
+            ("f", "app/device"),
+            ("v", "level"),
+            ("/", "search"),
+            ("↑↓", "scroll"),
+            ("end", "follow"),
+        ],
         _ => &[],
     };
     let common: &[(&str, &str)] = &[
-        ("1-6", "pages"),
+        ("1-7", "pages"),
         ("a", "actions"),
         (":", "adb"),
         ("m", "mark"),
+        ("l", "events"),
         ("w", "window"),
         ("space", "pause"),
         ("p", "app"),
@@ -843,7 +1017,7 @@ fn help_popup(pen: &mut Pen, _app: &App, area: Rect) {
         Some(t.yellow),
     );
     let rows: &[(&str, &str)] = &[
-        ("1-6  tab  shift+tab", "switch pages"),
+        ("1-7  tab  shift+tab", "switch pages (7 is the live logcat)"),
         ("esc", "back to Overview, or clear the table filter"),
         ("p / x", "pick an app / measure the whole device"),
         ("d", "pick a device"),
@@ -859,6 +1033,11 @@ fn help_popup(pen: &mut Pen, _app: &App, area: Rect) {
         ("r", "Frames page: reset frame stats"),
         ("c", "start or stop the network capture agent"),
         ("m / M", "drop a marker now / with a label"),
+        (
+            "l",
+            "app events: crashes, ANRs, starts, GC; enter opens the log",
+        ),
+        ("f / v", "Logcat page: app or whole device / lowest level"),
         ("w", "chart window: 1, 2, 5, 15, 30 min"),
         ("space", "pause"),
         ("s", "sort the table on this page"),

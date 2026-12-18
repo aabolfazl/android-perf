@@ -60,6 +60,8 @@ pub enum Update {
     Capture(Box<proto::Snapshot>),
     CaptureStopped,
     CaptureError(String),
+    Log(crate::events::LogEvent),
+    LogLines(Vec<crate::events::RawLine>),
     Support(Source, Support),
     Error(Source, String),
 }
@@ -119,6 +121,10 @@ pub fn spawn(config: Config) -> Collectors {
         config.package.clone(),
         config.groups,
         caps_rx,
+    )));
+    tasks.push(tokio::spawn(crate::events::logcat_task(
+        tx.clone(),
+        serial.clone(),
     )));
     if config.watch_devices {
         tasks.push(tokio::spawn(devices_task(tx.clone())));

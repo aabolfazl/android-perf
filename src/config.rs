@@ -171,7 +171,7 @@ impl Config {
         self.memory_interval_ms = self.memory_interval_ms.clamp(500, 60_000);
         self.history_min = self.history_min.clamp(1, 360);
         self.window_s = self.window_s.clamp(30, 3600);
-        self.start_page = self.start_page.clamp(1, 6);
+        self.start_page = self.start_page.clamp(1, 7);
         self
     }
 
